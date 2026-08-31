@@ -11,9 +11,9 @@
 !/am-kernels/*
 !/rt-thread-am/*
 !/ysyxSoC/*
-/riscv-arch-test
 !Makefile
 !README.md
 !.gitignore
 !init.sh
 /riscv-tests
+/riscv-arch-test
