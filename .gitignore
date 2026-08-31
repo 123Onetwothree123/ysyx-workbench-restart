@@ -8,11 +8,11 @@
 !/npc/*
 !/fceux-am/*
 !/nvboard/*
-!/riscv-tests/*
 !/am-kernels/*
 !/rt-thread-am/*
-!/riscv-arch-test/*
 !/ysyxSoC/*
+/riscv-tests
+/riscv-arch-test
 !Makefile
 !README.md
 !.gitignore
