@@ -9,124 +9,189 @@ import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.util._
 
-class ESPWrapper(nss: Int = 4) extends BlackBox(Map("nss" -> nss)) with HasBlackBoxInline {
-  val io = IO(Flipped(new PSRAMBundle(nss)))
-
-  setInline("ESPWrapper.v",
-   s"""module ESPWrapper #(
-      |  parameter nss = 4
-      |)(
-      |  input sck_o,
-      |  input [nss-1:0] nss_o,
-      |  inout dio_0,
-      |  inout dio_1,
-      |  inout dio_2,
-      |  inout dio_3
-      |);
-      |  ESP_PSRAM64H psram(
-      |   .sclk(sck_o),
-      |   .csn(nss_o[0]),
-      |   .sio({dio_3, dio_2, dio_1, dio_0})  // bidirection for inout
-      | );
-      |endmodule
-    """.stripMargin)
+class QSPIIO extends Bundle {
+  val sck = Output(Bool())
+  val ce_n = Output(Bool())
+  val dio = Analog(4.W)
 }
 
-class NmiIO extends Bundle {
-  val valid: Bool = Input(Bool())
-  val addr:  UInt = Input(UInt(32.W))
-  val wdata: UInt = Input(UInt(32.W))
-  val wstrb: UInt = Input(UInt(4.W))
-  val rdata: UInt = Output(UInt(32.W))
-  val ready: Bool = Output(Bool())
-}
-
-class SPIBaseBundle(nss: Int = 4) extends Bundle {
-  val sck_o = Output(Bool())
-  val nss_o = Output(UInt(nss.W))
-}
-
-class PSRAMCtrlBundle(nss: Int = 4) extends SPIBaseBundle(nss) {
-  val io_oe_o = Output(UInt(4.W))
-  val io_di_i = Input(UInt(4.W))
-  val io_do_o = Output(UInt(4.W))
-  val irq_o   = Output(Bool())
-}
-
-class PSRAMBundle(nss: Int = 4) extends SPIBaseBundle(nss) {
-  val dio = Vec(4, Analog(1.W))
-}
-
-class nmi_psram(nss: Int = 4) extends BlackBox(Map("nss" -> nss)) {
+class psram_top_apb extends BlackBox {
   val io = IO(new Bundle {
-    val clk_i:   Clock           = Input(Clock())
-    val rst_n_i: Bool            = Input(Bool())
-    val nmi:     NmiIO           = new NmiIO
-    val psram:   PSRAMCtrlBundle = new PSRAMCtrlBundle(nss)
+    val clock = Input(Clock())
+    val reset = Input(Reset())
+    val in = Flipped(new APBBundle(APBBundleParameters(addrBits = 32, dataBits = 32)))
+    val qspi = new QSPIIO
   })
 }
 
-class PSRAMWrapper(address: BigInt, nss: Int = 4) extends Module {
-  val io           = IO(new Bundle {
-    val in:   APBBundle       = Flipped(new APBBundle(APBBundleParameters(addrBits = 32, dataBits = 32)))
-    val qspi: PSRAMCtrlBundle = new PSRAMCtrlBundle(nss)
-  })
-  val npsram: nmi_psram = Module(new nmi_psram(nss))
+class psram extends BlackBox {
+  val io = IO(Flipped(new QSPIIO))
+}
 
-  val addrReg:  UInt = Reg(UInt(32.W))
-  val wdataReg: UInt = Reg(UInt(32.W))
-  val wstrbReg: UInt = Reg(UInt(4.W))
+class psramChisel extends RawModule {
+  val io = IO(Flipped(new QSPIIO))
+  val output = Wire(UInt(4.W))
+  val en = Wire(Bool())
+  val input = TriStateInBuf(io.dio, output, en)
 
-  // PSRAM controller has 4 chips, each 8MB (23-bit address + 2-bit chip select).
-  // Total addressable space: 32MB (0x0000_0000 ~ 0x01FF_FFFF after offset removal)
-  // Map input address range to PSRAM controller's expected format:
-  //   - Bits [31:28]: 0x4 (controller identification)
-  //   - Bits [27:25]: zero padding
-  //   - Bits [24:23]: chip select (handled by psram.sv)
-  //   - Bits [22:2]:  address within chip
-  //   - Bits [1:0]:   always 0 (word-aligned)
-  val cs:   UInt = io.in.paddr(24, 23)
-  val addr: UInt = io.in.paddr(22, 2)
-  val remappedAddress: UInt = Cat("h4".U(4.W), 0.U(3.W), cs, addr, 0.U(2.W))  // 32 bits total
+  val idle :: rx_cmd :: rx_addr :: dummy :: tx_data :: rx_data :: Nil = Enum(6)
+  val sck_clock = io.sck.asClock
+  val ce_reset = io.ce_n.asAsyncReset
 
-  val psram_idle :: psram_active :: Nil = Enum(2)
-  val psram_state: UInt = RegInit(psram_idle)
+  val state = withClockAndReset(sck_clock, ce_reset) {
+    RegInit(rx_cmd)
+  }
+  val counter = withClockAndReset(sck_clock, ce_reset) {
+    RegInit(0.U(4.W))
+  }
+  val cmd = withClockAndReset(sck_clock, ce_reset) {
+    RegInit(0.U(8.W))
+  }
+  val addr = withClockAndReset(sck_clock, ce_reset) {
+    RegInit(0.U(24.W))
+  }
+  val wdata = withClockAndReset(sck_clock, ce_reset) {
+    RegInit(0.U(32.W))
+  }
+  val setQPI = WireDefault(false.B)
+  val QPIMode = withClockAndReset(sck_clock, false.B.asAsyncReset) {
+    val q = RegInit(false.B)
+    when(setQPI) { q := true.B }
+    q
+  }
+  val MemoryAddress = addr(21, 0)
 
-  val setup: Bool = io.in.psel && !io.in.penable
-
-  switch(psram_state) {
-    is(psram_idle) {
-      psram_state := Mux(setup, psram_active, psram_idle)
-      addrReg     := Mux(setup, remappedAddress, addrReg)
-      wdataReg    := Mux(setup, io.in.pwdata, wdataReg)
-      wstrbReg    := Mux(setup, Mux(io.in.pwrite, io.in.pstrb, 0.U), wstrbReg)
+  val memory = withClock(sck_clock) { Mem(1 << 22, UInt(8.W)) }
+  val rdata = withClock(sck_clock) {
+    Cat(
+      memory.read(MemoryAddress + 3.U),
+      memory.read(MemoryAddress + 2.U),
+      memory.read(MemoryAddress + 1.U),
+      memory.read(MemoryAddress + 0.U)
+    )
+  }
+  withClockAndReset(sck_clock, ce_reset) {
+    switch(state) {
+      is(idle) {
+        state := idle
+      }
+      is(rx_cmd) {
+        val cmd_end = Mux(QPIMode, counter === 1.U, counter === 7.U)
+        when(cmd_end) {
+          counter := 0.U
+          when(!QPIMode && Cat(cmd(6, 0), input(0)) === "h35".U) {
+            setQPI := true.B
+            state := idle
+          }.otherwise {
+            state := rx_addr
+          }
+        }.otherwise {
+          counter := counter + 1.U
+        }
+      }
+      is(rx_addr) {
+        when(counter === 5.U) {
+          counter := 0.U
+          state := Mux(
+            cmd === "heb".U,
+            dummy,
+            Mux(cmd === "h38".U, rx_data, idle)
+          )
+        }.otherwise {
+          counter := counter + 1.U
+        }
+      }
+      is(dummy) {
+        when(counter === 5.U) {
+          counter := 0.U
+          state := tx_data
+        }.otherwise {
+          counter := counter + 1.U
+        }
+      }
+      is(tx_data) {
+        when(counter === 7.U) {
+          counter := 0.U
+          state := idle
+        }.otherwise {
+          counter := counter + 1.U
+        }
+      }
+      is(rx_data) {
+        val new_wdata = Cat(wdata(27, 0), input)
+        when(counter === 7.U) {
+          counter := 0.U
+          state := idle
+          memory.write(MemoryAddress, new_wdata(31, 24))
+          memory.write(MemoryAddress + 1.U, new_wdata(23, 16))
+          memory.write(MemoryAddress + 2.U, new_wdata(15, 8))
+          memory.write(MemoryAddress + 3.U, new_wdata(7, 0))
+        }.otherwise {
+          counter := counter + 1.U
+          when(counter === 1.U) { memory.write(MemoryAddress, new_wdata(7, 0)) }
+          when(counter === 3.U) {
+            memory.write(MemoryAddress + 1.U, new_wdata(7, 0))
+          }
+          when(counter === 5.U) {
+            memory.write(MemoryAddress + 2.U, new_wdata(7, 0))
+          }
+        }
+      }
     }
-    is(psram_active) {
-      psram_state := Mux(npsram.io.nmi.ready, psram_idle, psram_active)
+    when(state === rx_cmd) {
+      when(QPIMode) {
+        when(counter === 0.U) { cmd := Cat(input, 0.U(4.W)) }
+          .elsewhen(counter === 1.U) {
+            cmd := Cat(cmd(7, 4), input)
+          }
+      }.otherwise {
+        cmd := Cat(cmd(6, 0), input(0))
+      }
+    }
+    when(state === rx_addr) {
+      addr := Cat(addr(19, 0), input)
+    }
+    when(state === rx_data) {
+      wdata := Cat(wdata(27, 0), input)
     }
   }
-  val active: Bool = psram_state === psram_active
-
-  npsram.io.clk_i     := clock
-  npsram.io.rst_n_i   := !reset.asBool
-  npsram.io.nmi.valid := active
-  npsram.io.nmi.addr  := addrReg
-  npsram.io.nmi.wdata := wdataReg
-  npsram.io.nmi.wstrb := wstrbReg
-  io.in.prdata        := npsram.io.nmi.rdata
-  io.in.pready        := !active || npsram.io.nmi.ready
-  io.in.pslverr       := false.B
-  io.qspi <> npsram.io.psram
+  output := Mux(
+    state === tx_data,
+    MuxLookup(counter, 0.U)(
+      Seq(
+        0.U -> rdata(7, 4),
+        1.U -> rdata(3, 0),
+        2.U -> rdata(15, 12),
+        3.U -> rdata(11, 8),
+        4.U -> rdata(23, 20),
+        5.U -> rdata(19, 16),
+        6.U -> rdata(31, 28),
+        7.U -> rdata(27, 24)
+      )
+    ),
+    0.U
+  )
+  en := state === tx_data
 }
 
-class APBPSRAM(address: Seq[AddressSet], nss: Int = 4)(implicit p: Parameters)
-  extends APB4DevTemplate(address, new PSRAMCtrlBundle(nss))((in: APBBundle, outer: LazyModuleImp, irq_o: Bool, extra) => {
-  // Check if the address set has only one element and get the base address
-  require(address.length == 1, "APBPSRAM requires only one address set now")
-  require(nss <= 4, "APBPSRAM supports no more than 4 PSRAM chips")
-  val mpsram = Module(new PSRAMWrapper(address.head.base, nss))
-  mpsram.clock := outer.clock
-  mpsram.reset := outer.reset
-  mpsram.io.in <> in
-  extra <> mpsram.io.qspi
-})
+class APBPSRAM(address: Seq[AddressSet])(implicit p: Parameters) extends LazyModule {
+  val node = APBSlaveNode(Seq(APBSlavePortParameters(
+    Seq(APBSlaveParameters(
+      address       = address,
+      executable    = true,
+      supportsRead  = true,
+      supportsWrite = true)),
+    beatBytes  = 4)))
+
+  lazy val module = new Impl
+  class Impl extends LazyModuleImp(this) {
+    val (in, _) = node.in(0)
+    val qspi_bundle = IO(new QSPIIO)
+
+    val mpsram = Module(new psramChisel)
+    mpsram.io.clock := clock
+    mpsram.io.reset := reset
+    mpsram.io.in <> in
+    qspi_bundle <> mpsram.io.qspi
+  }
+}

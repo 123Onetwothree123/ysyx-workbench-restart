@@ -2,7 +2,6 @@ package ysyx
 
 import chisel3._
 import chisel3.util._
-import chisel3.util.experimental.forceName
 
 import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.subsystem._
@@ -11,90 +10,191 @@ import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.util._
 
 object CPUAXI4BundleParameters {
-  def dataBits = if (Config.isCPUDataBits64) 64 else 32
-  def apply() = AXI4BundleParameters(addrBits = 32, dataBits = dataBits, idBits = Config.idBits)
+  def apply() = AXI4BundleParameters(
+    addrBits = 32,
+    dataBits = 32,
+    idBits = ChipLinkParam.idBits
+  )
 }
 
-class CPUBundle extends Bundle {
-  val interrupt = if (!Config.isSimpleBus) Some(Input(Bool())) else None
-  val master = if (!Config.isSimpleBus) Some(AXI4Bundle(CPUAXI4BundleParameters())) else None
-  val slave = if (!Config.isSimpleBus) Some(Flipped(AXI4Bundle(CPUAXI4BundleParameters()))) else None
-  val ifu = if (Config.isSimpleBus) Some(new IMEM) else None
-  val lsu = if (Config.isSimpleBus) Some(new DMEM) else None
-}
-
-class ysyx_00000000 extends BlackBox {
+class ysyx_26030103 extends BlackBox {
   val io = IO(new Bundle {
     val clock = Input(Clock())
     val reset = Input(Reset())
-    val io = new CPUBundle
+    val io_interrupt = Input(Bool())
+    val io_master = AXI4Bundle(CPUAXI4BundleParameters())
+    val io_slave = Flipped(AXI4Bundle(CPUAXI4BundleParameters()))
+    val io_trap_valid = Output(Bool())
+    val io_trap_pc = Output(UInt(32.W))
+    val io_debug_gpr_raddr = Input(UInt(5.W))
+    val io_debug_gpr_rdata = Output(UInt(32.W))
+    val io_debug_pc = Output(UInt(32.W))
+    val io_debug_instructions = Output(UInt(32.W))
+    val io_debug_mtrace_valid = Output(Bool())
+    val io_debug_mtrace_wen   = Output(Bool())
+    val io_debug_mtrace_addr  = Output(UInt(32.W))
+    val io_debug_mtrace_wdata = Output(UInt(32.W))
+    val io_debug_mtrace_rdata = Output(UInt(32.W))
+    val io_debug_mtrace_width = Output(UInt(2.W))
+    val io_debug_access_fault = Output(Bool())
+    val io_debug_access_fault_resp = Output(UInt(2.W))
+    val io_debug_commit = Output(Bool())
+    val io_perf_ifu_fetch  = Output(Bool())
+    val io_perf_exu_done   = Output(Bool())
+    val io_perf_lsu_load   = Output(Bool())
+    val io_perf_lsu_store  = Output(Bool())
+    val io_perf_alu_op     = Output(Bool())
+    val io_perf_mem_op     = Output(Bool())
+    val io_perf_csr_op     = Output(Bool())
+    val io_perf_branch_op  = Output(Bool())
+    val io_perf_jal_op     = Output(Bool())
+    val io_perf_jalr_op    = Output(Bool())
+    val io_perf_ifu_stall_pipeline = Output(Bool())
+    val io_perf_ifu_stall_axi      = Output(Bool())
+    val io_perf_ifu_stall_redirect = Output(Bool())
+    val io_perf_execution_active   = Output(Bool())
+    val io_perf_lsu_active         = Output(Bool())
+    val io_perf_ifu_stall_ar       = Output(Bool())
+    val io_perf_ifu_stall_r        = Output(Bool())
+    val io_perf_ifu_stall_idle     = Output(Bool())
+    val io_perf_exu_stall_lsu      = Output(Bool())
+    val io_perf_lsu_load_active    = Output(Bool())
+    val io_perf_lsu_store_active   = Output(Bool())
+    val io_perf_lsu_stall_read_ar  = Output(Bool())
+    val io_perf_lsu_stall_read_r   = Output(Bool())
+    val io_perf_lsu_stall_write_req = Output(Bool())
+    val io_perf_lsu_stall_write_b  = Output(Bool())
+    val io_perf_icache_hit         = Output(Bool())
+    val io_perf_icache_miss        = Output(Bool())
+    val io_perf_idu_stall_raw         = Output(Bool())
+    val io_perf_idu_stall_raw_loaduse = Output(Bool())
+    val io_perf_idu_stall_raw_alu     = Output(Bool())
+    val io_perf_exu_idle_noinput      = Output(Bool())
+    val io_perf_trap                  = Output(Bool())
+    val io_perf_mem_waitslot          = Output(Bool())
   })
-}
-
-class CoreMultiplexer(numCore: Int) extends Module {
-  val io = IO(new Bundle {
-    val coreSel = Input(UInt(Config.coreSelWidth.W))
-    val out = AXI4Bundle(CPUAXI4BundleParameters())
-    val in = Flipped(Vec(numCore, AXI4Bundle(CPUAXI4BundleParameters())))
-    val interrupt_in = Input(Bool())
-    val interrupt_out = Output(Vec(numCore, Bool()))
-  })
-
-  io.out := DontCare
-  io.in.zipWithIndex.map { case (in, i) =>
-    in := DontCare
-    when (i.U === io.coreSel) {
-      io.out <> in
-    }
-  }
-
-  io.interrupt_out := 0.U.asTypeOf(io.interrupt_out)
-  io.interrupt_out(io.coreSel) := io.interrupt_in
 }
 
 class CPU(idBits: Int)(implicit p: Parameters) extends LazyModule {
-  val masterNode = AXI4MasterNode(p(ExtIn).map(params =>
-    AXI4MasterPortParameters(
-      masters = Seq(AXI4MasterParameters(
-        name = "cpu",
-        id   = IdRange(0, 1 << idBits))))).toSeq)
+  val masterNode = AXI4MasterNode(
+    p(ExtIn)
+      .map(params =>
+        AXI4MasterPortParameters(
+          masters = Seq(
+            AXI4MasterParameters(name = "cpu", id = IdRange(0, 1 << idBits))
+          )
+        )
+      )
+      .toSeq
+  )
   lazy val module = new Impl
   class Impl extends LazyModuleImp(this) {
     val (master, _) = masterNode.out(0)
     val interrupt = IO(Input(Bool()))
     val slave = IO(Flipped(AXI4Bundle(CPUAXI4BundleParameters())))
 
-    val cmp = Module(new CoreMultiplexer(Config.numCore))
-    val io_coreSel = IO(Input(UInt(cmp.io.coreSel.getWidth.W)))
-    cmp.io.coreSel := io_coreSel
+    val cpu = Module(new ysyx_26030103)
+    cpu.io.clock := clock
+    cpu.io.reset := reset
+    cpu.io.io_interrupt := interrupt
+    cpu.io.io_slave <> slave
+    master <> cpu.io.io_master
 
-    cmp.io.interrupt_in := interrupt
-
-    master <> cmp.io.out
-    cmp.io.in.zipWithIndex.map { case (in, i) =>
-      val cpu = Module(new ysyx_00000000)
-      forceName(cpu, s"core${i}")
-      cpu.io.clock := clock
-      cpu.io.reset := reset
-      val master = if (Config.isSimpleBus) {
-        val bridge = Module(new MemBridge)
-        forceName(bridge, s"bridge${i}")
-        bridge.io.ifu <> cpu.io.io.ifu.get
-        bridge.io.lsu <> cpu.io.io.lsu.get
-        slave := DontCare
-        bridge.io.master
-      } else {
-        cpu.io.io.interrupt.get := cmp.io.interrupt_out(i)
-        cpu.io.io.slave.get <> slave  // FIXME: this should also use CoreMultiplexer
-        cpu.io.io.master.get
-      }
-      if (Config.isCPUDataBits64) {
-        val bridge2 = Module(new AXI64to32)
-        bridge2.io.in <> master
-        in <> bridge2.io.out
-      } else {
-        in <> master
-      }
-    }
+    val trap_valid = IO(Output(Bool()))
+    val trap_pc = IO(Output(UInt(32.W)))
+    trap_valid := cpu.io.io_trap_valid
+    trap_pc := cpu.io.io_trap_pc
+    val debug_gpr_raddr = IO(Input(UInt(5.W)))
+    val debug_gpr_rdata = IO(Output(UInt(32.W)))
+    val debug_pc = IO(Output(UInt(32.W)))
+    cpu.io.io_debug_gpr_raddr := debug_gpr_raddr
+    debug_gpr_rdata := cpu.io.io_debug_gpr_rdata
+    debug_pc := cpu.io.io_debug_pc
+    val debug_instructions = IO(Output(UInt(32.W)))
+    debug_instructions := cpu.io.io_debug_instructions
+    val debug_mtrace_valid = IO(Output(Bool()))
+    val debug_mtrace_wen   = IO(Output(Bool()))
+    val debug_mtrace_addr  = IO(Output(UInt(32.W)))
+    val debug_mtrace_wdata = IO(Output(UInt(32.W)))
+    val debug_mtrace_rdata = IO(Output(UInt(32.W)))
+    val debug_mtrace_width = IO(Output(UInt(2.W)))
+    debug_mtrace_valid := cpu.io.io_debug_mtrace_valid
+    debug_mtrace_wen   := cpu.io.io_debug_mtrace_wen
+    debug_mtrace_addr  := cpu.io.io_debug_mtrace_addr
+    debug_mtrace_wdata := cpu.io.io_debug_mtrace_wdata
+    debug_mtrace_rdata := cpu.io.io_debug_mtrace_rdata
+    debug_mtrace_width := cpu.io.io_debug_mtrace_width
+    val debug_access_fault = IO(Output(Bool()))
+    debug_access_fault := cpu.io.io_debug_access_fault
+    val debug_access_fault_resp = IO(Output(UInt(2.W)))
+    debug_access_fault_resp := cpu.io.io_debug_access_fault_resp
+    val debug_commit = IO(Output(Bool()))
+    debug_commit := cpu.io.io_debug_commit
+    val perf_mem_waitslot = IO(Output(Bool()))
+    perf_mem_waitslot := cpu.io.io_perf_mem_waitslot
+    val perf_ifu_fetch = IO(Output(Bool()))
+    perf_ifu_fetch := cpu.io.io_perf_ifu_fetch
+    val perf_exu_done = IO(Output(Bool()))
+    perf_exu_done := cpu.io.io_perf_exu_done
+    val perf_lsu_load = IO(Output(Bool()))
+    perf_lsu_load := cpu.io.io_perf_lsu_load
+    val perf_lsu_store = IO(Output(Bool()))
+    perf_lsu_store := cpu.io.io_perf_lsu_store
+    val perf_alu_op = IO(Output(Bool()))
+    perf_alu_op := cpu.io.io_perf_alu_op
+    val perf_mem_op = IO(Output(Bool()))
+    perf_mem_op := cpu.io.io_perf_mem_op
+    val perf_csr_op = IO(Output(Bool()))
+    perf_csr_op := cpu.io.io_perf_csr_op
+    val perf_branch_op = IO(Output(Bool()))
+    perf_branch_op := cpu.io.io_perf_branch_op
+    val perf_jal_op = IO(Output(Bool()))
+    perf_jal_op := cpu.io.io_perf_jal_op
+    val perf_jalr_op = IO(Output(Bool()))
+    perf_jalr_op := cpu.io.io_perf_jalr_op
+    val perf_ifu_stall_pipeline = IO(Output(Bool()))
+    perf_ifu_stall_pipeline := cpu.io.io_perf_ifu_stall_pipeline
+    val perf_ifu_stall_axi = IO(Output(Bool()))
+    perf_ifu_stall_axi := cpu.io.io_perf_ifu_stall_axi
+    val perf_ifu_stall_redirect = IO(Output(Bool()))
+    perf_ifu_stall_redirect := cpu.io.io_perf_ifu_stall_redirect
+    val perf_execution_active = IO(Output(Bool()))
+    perf_execution_active := cpu.io.io_perf_execution_active
+    val perf_lsu_active = IO(Output(Bool()))
+    perf_lsu_active := cpu.io.io_perf_lsu_active
+    val perf_ifu_stall_ar = IO(Output(Bool()))
+    perf_ifu_stall_ar := cpu.io.io_perf_ifu_stall_ar
+    val perf_ifu_stall_r = IO(Output(Bool()))
+    perf_ifu_stall_r := cpu.io.io_perf_ifu_stall_r
+    val perf_ifu_stall_idle = IO(Output(Bool()))
+    perf_ifu_stall_idle := cpu.io.io_perf_ifu_stall_idle
+    val perf_exu_stall_lsu = IO(Output(Bool()))
+    perf_exu_stall_lsu := cpu.io.io_perf_exu_stall_lsu
+    val perf_lsu_load_active = IO(Output(Bool()))
+    perf_lsu_load_active := cpu.io.io_perf_lsu_load_active
+    val perf_lsu_store_active = IO(Output(Bool()))
+    perf_lsu_store_active := cpu.io.io_perf_lsu_store_active
+    val perf_lsu_stall_read_ar = IO(Output(Bool()))
+    perf_lsu_stall_read_ar := cpu.io.io_perf_lsu_stall_read_ar
+    val perf_lsu_stall_read_r = IO(Output(Bool()))
+    perf_lsu_stall_read_r := cpu.io.io_perf_lsu_stall_read_r
+    val perf_lsu_stall_write_req = IO(Output(Bool()))
+    perf_lsu_stall_write_req := cpu.io.io_perf_lsu_stall_write_req
+    val perf_lsu_stall_write_b = IO(Output(Bool()))
+    perf_lsu_stall_write_b := cpu.io.io_perf_lsu_stall_write_b
+    val perf_icache_hit = IO(Output(Bool()))
+    perf_icache_hit := cpu.io.io_perf_icache_hit
+    val perf_icache_miss = IO(Output(Bool()))
+    perf_icache_miss := cpu.io.io_perf_icache_miss
+    val perf_idu_stall_raw = IO(Output(Bool()))
+    perf_idu_stall_raw := cpu.io.io_perf_idu_stall_raw
+    val perf_idu_stall_raw_loaduse = IO(Output(Bool()))
+    perf_idu_stall_raw_loaduse := cpu.io.io_perf_idu_stall_raw_loaduse
+    val perf_idu_stall_raw_alu = IO(Output(Bool()))
+    perf_idu_stall_raw_alu := cpu.io.io_perf_idu_stall_raw_alu
+    val perf_exu_idle_noinput = IO(Output(Bool()))
+    perf_exu_idle_noinput := cpu.io.io_perf_exu_idle_noinput
+    val perf_trap = IO(Output(Bool()))
+    perf_trap := cpu.io.io_perf_trap
   }
 }

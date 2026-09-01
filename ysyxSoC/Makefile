@@ -1,5 +1,5 @@
-V_FILE_GEN   = build/ElaborateTop.sv
-V_FILE_FINAL = build/ElaborateTop.v
+V_FILE_GEN   = build/ysyxSoCTop.sv
+V_FILE_FINAL = build/ysyxSoCFull.v
 SCALA_FILES = $(shell find src/ -name "*.scala")
 
 # Firtool version
@@ -15,7 +15,6 @@ $(V_FILE_FINAL): $(SCALA_FILES)
 	mv $(V_FILE_GEN) $@
 	sed -i -e 's/_\(aw\|ar\|w\|r\|b\)_\(\|bits_\)/_\1/g' $@
 	sed -i '/firrtl_black_box_resource_files.f/, $$d' $@
-	sed -i -e 's+\t// @.*++' $@
 
 verilog: $(V_FILE_FINAL)
 
